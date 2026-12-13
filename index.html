@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Flappy Bird</title>
+<meta name="theme-color" content="#7ec8e3">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Flappy">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+  :root {
+    --sky-top: #7ec8e3;
+    --sky-bottom: #d6f1f7;
+    --pipe: #3f9b4a;
+    --pipe-dark: #2c6e35;
+    --ground: #d9b36c;
+    --ground-dark: #b88f45;
+    --bird: #f5c542;
+    --ink: #1f2a30;
+    --page: #1f2a30;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--page);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+    color: #fff;
+    -webkit-user-select: none;
+    user-select: none;
+    overscroll-behavior: none;
+    -webkit-touch-callout: none;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+             env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  }
+  #wrap { position: relative; }
+  canvas {
+    display: block;
+    width: min(92vw, 400px);
+    height: auto;
+    aspect-ratio: 400 / 600;
+    border-radius: 8px;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  #mute {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    padding: 6px 10px;
+    font: bold 13px "Trebuchet MS", "Segoe UI", sans-serif;
+    color: #fff;
+    background: rgba(31, 42, 48, 0.65);
+    border: 2px solid rgba(255, 255, 255, 0.8);
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  #mute:hover { background: rgba(31, 42, 48, 0.85); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="400" height="600" tabindex="0" aria-label="Flappy Bird game. Press space or click to flap."></canvas>
+  <button id="mute" type="button" tabindex="-1" aria-label="Toggle sound (M)">Sound on</button>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+
+  // --- Tunable settings ---
+  const GRAVITY = 0.45;
+  const FLAP_VELOCITY = -7.5;
+  const PIPE_WIDTH = 64;
+  const PIPE_GAP = 150;
+  const PIPE_SPEED = 2.4;
+  const PIPE_INTERVAL = 95;   // frames between pipes
+  const GROUND_HEIGHT = 80;
+
+  // --- State ---
+  let state = "ready";        // ready | playing | over
+  let bird, pipes, score, best, frame, groundX;
+
+  best = readBest();
+
+  function readBest() {
+    try { return Number(localStorage.getItem("flappyBest")) || 0; }
+    catch { return 0; }
+  }
+  function saveBest(v) {
+    try { localStorage.setItem("flappyBest", String(v)); } catch {}
+  }
+
+  function reset() {
+    bird = { x: 100, y: H / 2 - 30, vy: 0, r: 14, angle: 0 };
+    pipes = [];
+    score = 0;
+    frame = 0;
+    groundX = 0;
+  }
+
+  // --- Sound (synthesized with Web Audio, so no audio files are needed) ---
+  let audioCtx = null;
+  let muted = false;
+  try { muted = localStorage.getItem("flappyMuted") === "1"; } catch {}
+
+  const muteBtn = document.getElementById("mute");
+
+  function updateMuteButton() {
+    muteBtn.textContent = muted ? "Sound off" : "Sound on";
+  }
+
+  function setMuted(value) {
+    muted = value;
+    try { localStorage.setItem("flappyMuted", muted ? "1" : "0"); } catch {}
+    updateMuteButton();
+  }
+
+  // Browsers only allow audio after a user gesture, so create it on first input.
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  }
+
+  function tone({ freq, endFreq = freq, duration = 0.12, type = "square", volume = 0.15, delay = 0 }) {
+    if (muted || !audioCtx) return;
+    const t = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(endFreq, 1), t + duration);
+    gain.gain.setValueAtTime(volume, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + duration + 0.02);
+  }
+
+  function noise(duration = 0.2, volume = 0.25) {
+    if (muted || !audioCtx) return;
+    const len = Math.floor(audioCtx.sampleRate * duration);
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = audioCtx.createBufferSource();
+    const gain = audioCtx.createGain();
+    src.buffer = buf;
+    gain.gain.value = volume;
+    src.connect(gain).connect(audioCtx.destination);
+    src.start();
+  }
+
+  const sfx = {
+    flap:  () => tone({ freq: 380, endFreq: 760, duration: 0.09, type: "triangle", volume: 0.2 }),
+    score: () => {
+      tone({ freq: 880,  duration: 0.08, type: "square", volume: 0.1 });
+      tone({ freq: 1320, duration: 0.14, type: "square", volume: 0.1, delay: 0.08 });
+    },
+    hit:   () => {
+      noise(0.18, 0.3);
+      tone({ freq: 180, endFreq: 60, duration: 0.2, type: "sawtooth", volume: 0.2 });
+    },
+    die:   () => tone({ freq: 420, endFreq: 90, duration: 0.5, type: "triangle", volume: 0.2, delay: 0.15 }),
+  };
+
+  muteBtn.addEventListener("click", () => {
+    ensureAudio();
+    setMuted(!muted);
+    muteBtn.blur(); // keep Space from re-triggering the button
+  });
+  updateMuteButton();
+
+  function flap() {
+    ensureAudio();
+    if (state === "ready") state = "playing";
+    if (state === "playing") {
+      bird.vy = FLAP_VELOCITY;
+      sfx.flap();
+    } else if (state === "over" && deadTime > 25) {
+      reset();
+      state = "ready";
+    }
+  }
+
+  let deadTime = 0;
+
+  // --- Input ---
+  window.addEventListener("keydown", e => {
+    if (e.code === "Space" || e.code === "ArrowUp") {
+      e.preventDefault();
+      if (!e.repeat) flap();
+    } else if (e.code === "KeyM" && !e.repeat) {
+      ensureAudio();
+      setMuted(!muted);
+    }
+  });
+  canvas.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    flap();
+  });
+
+  // --- Update ---
+  function update() {
+    if (state === "ready") {
+      // gentle idle bob
+      bird.y = H / 2 - 30 + Math.sin(frame / 12) * 8;
+      groundX = (groundX - PIPE_SPEED) % 24;
+      frame++;
+      return;
+    }
+
+    if (state === "playing") {
+      frame++;
+      bird.vy += GRAVITY;
+      bird.y += bird.vy;
+      bird.angle = Math.max(-0.45, Math.min(1.2, bird.vy * 0.08));
+      groundX = (groundX - PIPE_SPEED) % 24;
+
+      if (frame % PIPE_INTERVAL === 1) {
+        const minTop = 60;
+        const maxTop = H - GROUND_HEIGHT - PIPE_GAP - 60;
+        const top = minTop + Math.random() * (maxTop - minTop);
+        pipes.push({ x: W + 10, top, scored: false });
+      }
+
+      for (const p of pipes) {
+        p.x -= PIPE_SPEED;
+        if (!p.scored && p.x + PIPE_WIDTH < bird.x) {
+          p.scored = true;
+          score++;
+          sfx.score();
+        }
+      }
+      pipes = pipes.filter(p => p.x + PIPE_WIDTH > -10);
+
+      if (hitsSomething()) {
+        state = "over";
+        deadTime = 0;
+        sfx.hit();
+        sfx.die();
+        if (score > best) { best = score; saveBest(best); }
+      }
+    } else if (state === "over") {
+      deadTime++;
+      // let the bird fall to the ground
+      if (bird.y < H - GROUND_HEIGHT - bird.r) {
+        bird.vy += GRAVITY;
+        bird.y = Math.min(bird.y + bird.vy, H - GROUND_HEIGHT - bird.r);
+        bird.angle = Math.min(1.5, bird.angle + 0.1);
+      }
+    }
+  }
+
+  function hitsSomething() {
+    if (bird.y + bird.r >= H - GROUND_HEIGHT) return true;
+    if (bird.y - bird.r <= 0) return true;
+    for (const p of pipes) {
+      const withinX = bird.x + bird.r > p.x && bird.x - bird.r < p.x + PIPE_WIDTH;
+      if (withinX && (bird.y - bird.r < p.top || bird.y + bird.r > p.top + PIPE_GAP)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // --- Drawing ---
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, getVar("--sky-top"));
+    g.addColorStop(1, getVar("--sky-bottom"));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawPipes() {
+    for (const p of pipes) {
+      drawPipe(p.x, 0, PIPE_WIDTH, p.top, true);
+      drawPipe(p.x, p.top + PIPE_GAP, PIPE_WIDTH, H - GROUND_HEIGHT - (p.top + PIPE_GAP), false);
+    }
+  }
+
+  function drawPipe(x, y, w, h, isTop) {
+    ctx.fillStyle = getVar("--pipe");
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = getVar("--pipe-dark");
+    ctx.fillRect(x + w - 8, y, 8, h);
+    // cap
+    const capH = 24;
+    const capY = isTop ? y + h - capH : y;
+    ctx.fillStyle = getVar("--pipe");
+    ctx.fillRect(x - 4, capY, w + 8, capH);
+    ctx.fillStyle = getVar("--pipe-dark");
+    ctx.fillRect(x + w - 4, capY, 8, capH);
+    ctx.strokeStyle = getVar("--pipe-dark");
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x - 4, capY, w + 8, capH);
+  }
+
+  function drawGround() {
+    const y = H - GROUND_HEIGHT;
+    ctx.fillStyle = getVar("--ground");
+    ctx.fillRect(0, y, W, GROUND_HEIGHT);
+    ctx.fillStyle = getVar("--ground-dark");
+    ctx.fillRect(0, y, W, 6);
+    for (let x = groundX; x < W; x += 24) {
+      ctx.fillRect(x, y + 6, 12, 6);
+    }
+  }
+
+  function drawBird() {
+    ctx.save();
+    ctx.translate(bird.x, bird.y);
+    ctx.rotate(bird.angle);
+    // body
+    ctx.fillStyle = getVar("--bird");
+    ctx.beginPath();
+    ctx.arc(0, 0, bird.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = getVar("--ink");
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // wing (flaps with velocity)
+    const wingUp = state === "playing" && bird.vy < 0;
+    ctx.fillStyle = "#e0a91e";
+    ctx.beginPath();
+    ctx.ellipse(-4, wingUp ? -2 : 3, 7, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // eye
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(6, -4, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = getVar("--ink");
+    ctx.beginPath();
+    ctx.arc(7.5, -4, 2, 0, Math.PI * 2);
+    ctx.fill();
+    // beak
+    ctx.fillStyle = "#e8693a";
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(21, 3);
+    ctx.lineTo(10, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function outlinedText(text, x, y, size, align = "center") {
+    ctx.font = `bold ${size}px "Trebuchet MS", "Segoe UI", sans-serif`;
+    ctx.textAlign = align;
+    ctx.lineWidth = size / 6;
+    ctx.strokeStyle = getVar("--ink");
+    ctx.lineJoin = "round";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(text, x, y);
+  }
+
+  function drawUI() {
+    if (state === "playing") {
+      outlinedText(String(score), W / 2, 90, 52);
+    } else if (state === "ready") {
+      outlinedText("Flappy Bird", W / 2, 150, 42);
+      outlinedText("Press space or tap to flap", W / 2, 400, 20);
+      if (best > 0) outlinedText("Best: " + best, W / 2, 440, 20);
+    } else if (state === "over") {
+      outlinedText("Game over", W / 2, 190, 44);
+      // score panel
+      ctx.fillStyle = "#f6ecd0";
+      ctx.strokeStyle = getVar("--ink");
+      ctx.lineWidth = 3;
+      roundRect(W / 2 - 100, 225, 200, 110, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = getVar("--ink");
+      ctx.font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.textAlign = "center";
+      ctx.fillText("Score", W / 2, 258);
+      ctx.fillText("Best", W / 2, 305);
+      ctx.font = 'bold 28px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.fillText(String(score), W / 2, 285);
+      ctx.fillText(String(best), W / 2, 330);
+      if (deadTime > 25) outlinedText("Press space or tap to retry", W / 2, 400, 18);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  const styleCache = {};
+  function getVar(name) {
+    if (!styleCache[name]) {
+      styleCache[name] = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    }
+    return styleCache[name];
+  }
+
+  function draw() {
+    drawBackground();
+    drawPipes();
+    drawGround();
+    drawBird();
+    drawUI();
+  }
+
+  // --- Fixed-timestep loop (same speed on 60Hz and 144Hz screens) ---
+  const STEP = 1000 / 60;
+  let last = performance.now(), acc = 0;
+  function loop(now) {
+    acc += Math.min(now - last, 100);
+    last = now;
+    while (acc >= STEP) { update(); acc -= STEP; }
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+
+  // Offline support. Service workers need http(s), so this is skipped for file:// pages.
+  if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    });
+  }
+})();
+</script>
+</body>
+</html>
